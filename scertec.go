@@ -28,7 +28,6 @@ import (
 // It does not connect to scertecd directly. (in fact, scertecd provides no
 // cert fetching service; scertecd only updates TLS cert secrets in setec.)
 type Client struct {
-	sc       setec.Client
 	st       *setec.Store
 	prefix   string
 	allowed  map[string]bool // domain name => true
@@ -62,7 +61,10 @@ func secretName(prefix, domain, typ string) string {
 // NewClient returns a new HTTPS cert client. It blocks until all the needed
 // secrets are available for retrieval by the Secret method, or ctx ends.  The
 // context passed to NewStore is only used for initializing the store.
-func NewClient(ctx context.Context, c setec.Client, cache setec.Cache, prefix string, domains ...string) (*Client, error) {
+//
+// The client c is typically a [setec.Client], but may be any
+// [setec.StoreClient], such as a [setec.FileClient].
+func NewClient(ctx context.Context, c setec.StoreClient, cache setec.Cache, prefix string, domains ...string) (*Client, error) {
 	if len(domains) == 0 {
 		return nil, errors.New("no domains provided")
 	}
@@ -79,7 +81,6 @@ func NewClient(ctx context.Context, c setec.Client, cache setec.Cache, prefix st
 		return nil, err
 	}
 	return &Client{
-		sc:      c,
 		st:      st,
 		prefix:  prefix,
 		allowed: allowed,
