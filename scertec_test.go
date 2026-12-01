@@ -5,12 +5,22 @@ package scertec
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
 	"crypto/tls"
+	"crypto/x509"
+	"encoding/json"
+	"encoding/pem"
 	"flag"
 	"io"
+	"math/big"
 	"net"
 	"net/http"
+	"os"
+	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/tailscale/setec/client/setec"
 )
@@ -146,5 +156,81 @@ func TestSupportsECDSA(t *testing.T) {
 				t.Errorf("supportsECDSA() = %v, want %v", got, tt.want)
 			}
 		})
+	}
+}
+
+func TestFileClient(t *testing.T) {
+	const domain, prefix = "test.example.com", "test/scertec/"
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		DNSNames:     []string{domain},
+		NotAfter:     time.Now().Add(time.Hour),
+	}
+
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, key.Public(), key)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	keyDER, err := x509.MarshalPKCS8PrivateKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyDER})
+	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	pemData := string(keyPEM) + string(certPEM)
+
+	path := filepath.Join(t.TempDir(), "secrets.json")
+	writeSecretsFile(t, path, secretName(prefix, domain, "ecdsa"), pemData)
+
+	fc, err := setec.NewFileClient(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	c, err := NewClient(t.Context(), fc, nil, prefix, domain)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cert, err := c.GetCertificate(&tls.ClientHelloInfo{
+		ServerName:      domain,
+		SupportedCurves: []tls.CurveID{tls.CurveP256},
+		CipherSuites:    []uint16{tls.TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256},
+	})
+
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if !cert.PrivateKey.(*ecdsa.PrivateKey).Equal(key) {
+		t.Error("GetCertificate returned the wrong key")
+	}
+}
+
+// writeSecretsFile is a test helper to generate a secret file to be used by
+// setec.FileClient
+func writeSecretsFile(t *testing.T, path, name, value string) {
+	t.Helper()
+	type secret struct {
+		Value   []byte
+		Version int
+	}
+	data, err := json.Marshal(map[string]any{
+		name: struct {
+			Secret secret `json:"secret"`
+		}{secret{[]byte(value), 1}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, data, 0600); err != nil {
+		t.Fatal(err)
 	}
 }
