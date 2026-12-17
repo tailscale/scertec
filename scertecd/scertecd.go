@@ -8,7 +8,10 @@
 //
 // It populates the following setec keys:
 //
-//   - {prefix}acme-key: the private key for the ACME account, as a PEM-encoded ECDSA key
+//   - {prefix}acme-key: the private key for the ACME account, as a PEM-encoded
+//     PKCS #8 ML-DSA-44 key
+//   - {prefix}acme-key-next: transient; the new ACME account key while an
+//     account key rollover from a weak (e.g. P-256) key is in progress
 //   - {prefix}domains/{domain-name}/rsa: PEM of private key, domain cert, LetsEncrypt cert
 //   - {prefix}domains/{domain-name}/ecdsa: PEM of private key, domain cert, LetsEncrypt cert
 package scertecd
@@ -18,7 +21,9 @@ import (
 	"context"
 	"crypto"
 	"crypto/ecdsa"
+	"crypto/ed25519"
 	"crypto/elliptic"
+	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha256"
@@ -44,9 +49,9 @@ import (
 	"github.com/aws/aws-sdk-go/aws"
 	"github.com/aws/aws-sdk-go/aws/session"
 	"github.com/aws/aws-sdk-go/service/route53"
+	"github.com/tailscale/scertec/scertecd/internal/acme"
 	"github.com/tailscale/setec/client/setec"
 	"github.com/tailscale/setec/types/api"
-	"golang.org/x/crypto/acme"
 )
 
 // Server is the scertec updater server.
@@ -64,6 +69,8 @@ type Server struct {
 	ACMEContact    string                           // optional email address for ACME registration
 	Prefix         string                           // setec secret prefix ("prod/scertec/")
 	Logf           func(format string, args ...any) // if nil, initialized to log.Printf
+
+	acmeDirectoryURL string // if empty, Let's Encrypt production; for tests
 
 	lazyInitOnce sync.Once // guards dts and optional fields above
 	dts          []domainAndType
@@ -205,6 +212,14 @@ func (s *Server) getACMEClient(ctx context.Context) (*acme.Client, error) {
 	ac, err := s.getOrMakeACMEClient(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("getOrMakeACMEClient: %w", err)
+	}
+	if isWeakACMEKey(ac.Key) {
+		// This must happen before initACMEReg: if a previous rollover
+		// completed but its new key wasn't promoted, the old key no longer
+		// has an account and initACMEReg would register a fresh one.
+		if ac, err = s.rotateWeakACMEKey(ctx, ac); err != nil {
+			return nil, fmt.Errorf("rotateWeakACMEKey: %w", err)
+		}
 	}
 	if err := s.initACMEReg(ctx, ac); err != nil {
 		return nil, fmt.Errorf("initACMEReg: %w", err)
@@ -495,48 +510,142 @@ func (s *Server) getOrMakeACMEClient(ctx context.Context) (*acme.Client, error) 
 	defer cancel()
 
 	secName := s.Prefix + "acme-key"
-
-	sec, err := s.SetecClient.Get(ctx, secName)
-	if err == nil {
-		priv, rest := pem.Decode(sec.Value)
-		if priv == nil {
-			s.Logf("secret %q has non-PEM garbage; ignoring", secName)
-		} else if len(bytes.TrimSpace(rest)) > 0 {
-			s.Logf("secret %q has unexpected data after first PEM block; ignoring secret", secName)
-		} else if !strings.Contains(priv.Type, "PRIVATE KEY") {
-			s.Logf("secret %q has unexpected PEM type %q (not a PRIVATE KEY); ignoring secret", secName, priv.Type)
-		} else {
-			privKey, err := parsePrivateKey(priv.Bytes)
-			if err != nil {
-				s.Logf("secret %q has invalid private key; ignoring error: %v", secName, err)
-			} else {
-				s.Logf("using cached ACME key")
-				return &acme.Client{
-					Key:       privKey,
-					UserAgent: "tailscale-scertec/1.0",
-				}, nil
-			}
-		}
-	}
-	if err != nil && !errors.Is(err, api.ErrNotFound) {
-		return nil, fmt.Errorf("could not get %q secret: %w", secName, err)
-	}
-	s.Logf("creating %q ...", secName)
-	privKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	privKey, err := s.loadACMEKey(ctx, secName)
 	if err != nil {
 		return nil, err
 	}
-	var pemBuf bytes.Buffer
-	if err := encodeECDSAKey(&pemBuf, privKey); err != nil {
+	if privKey != nil {
+		s.Logf("using cached ACME key")
+		return s.newACMEClient(privKey), nil
+	}
+	s.Logf("creating %q ...", secName)
+	privKey, err = s.putNewACMEKey(ctx, secName)
+	if err != nil {
 		return nil, err
 	}
-	if _, err := s.putAndActivateSecret(ctx, s.Logf, secName, pemBuf.Bytes()); err != nil {
-		return nil, err
-	}
+	return s.newACMEClient(privKey), nil
+}
+
+func (s *Server) newACMEClient(key crypto.Signer) *acme.Client {
 	return &acme.Client{
-		Key:       privKey,
-		UserAgent: "tailscale-scertec/1.0",
-	}, nil
+		Key:          key,
+		DirectoryURL: s.acmeDirectoryURL,
+		UserAgent:    "tailscale-scertec/1.0",
+	}
+}
+
+// loadACMEKey returns the ACME account private key stored in setec under
+// secName. It returns (nil, nil) if the secret doesn't exist or doesn't
+// contain a usable private key.
+func (s *Server) loadACMEKey(ctx context.Context, secName string) (crypto.Signer, error) {
+	sec, err := s.SetecClient.Get(ctx, secName)
+	if errors.Is(err, api.ErrNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("could not get %q secret: %w", secName, err)
+	}
+	priv, rest := pem.Decode(sec.Value)
+	if priv == nil {
+		s.Logf("secret %q has non-PEM garbage; ignoring", secName)
+	} else if len(bytes.TrimSpace(rest)) > 0 {
+		s.Logf("secret %q has unexpected data after first PEM block; ignoring secret", secName)
+	} else if !strings.Contains(priv.Type, "PRIVATE KEY") {
+		s.Logf("secret %q has unexpected PEM type %q (not a PRIVATE KEY); ignoring secret", secName, priv.Type)
+	} else {
+		privKey, err := parsePrivateKey(priv.Bytes)
+		if err != nil {
+			s.Logf("secret %q has invalid private key; ignoring error: %v", secName, err)
+			return nil, nil
+		}
+		return privKey, nil
+	}
+	return nil, nil
+}
+
+// putNewACMEKey generates a new ML-DSA-44 ACME account key and stores it in
+// setec under secName.
+func (s *Server) putNewACMEKey(ctx context.Context, secName string) (crypto.Signer, error) {
+	privKey, err := mldsa.GenerateKey(mldsa.MLDSA44())
+	if err != nil {
+		return nil, err
+	}
+	if err := s.putACMEKey(ctx, secName, privKey); err != nil {
+		return nil, err
+	}
+	return privKey, nil
+}
+
+func (s *Server) putACMEKey(ctx context.Context, secName string, key crypto.Signer) error {
+	var pemBuf bytes.Buffer
+	if err := encodePrivateKeyPEM(&pemBuf, key); err != nil {
+		return err
+	}
+	_, err := s.putAndActivateSecret(ctx, s.Logf, secName, pemBuf.Bytes())
+	return err
+}
+
+// rotateWeakACMEKey migrates the ACME account using the weak key in old to a
+// new ML-DSA-44 key using the RFC 8555 section 7.3.5 key change flow, so the
+// existing account is kept. It returns a client using the new key.
+//
+// The new key is stored in setec ({prefix}acme-key-next) before the key change
+// is sent to the CA, so a crash at any point can't lose the account: a later
+// run finds the pending key, notices whether the CA already accepted it, and
+// finishes the migration.
+func (s *Server) rotateWeakACMEKey(ctx context.Context, old *acme.Client) (*acme.Client, error) {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+
+	curName := s.Prefix + "acme-key"
+	nextName := s.Prefix + "acme-key-next"
+
+	nextKey, err := s.loadACMEKey(ctx, nextName)
+	if err != nil {
+		return nil, err
+	}
+	if nextKey == nil || isWeakACMEKey(nextKey) {
+		s.Logf("ACME account key is weak; creating replacement %q ...", nextName)
+		if nextKey, err = s.putNewACMEKey(ctx, nextName); err != nil {
+			return nil, err
+		}
+	} else {
+		s.Logf("resuming ACME account key rotation with existing %q", nextName)
+	}
+	next := s.newACMEClient(nextKey)
+
+	switch _, err := next.GetReg(ctx, "" /* pre-RFC param */); {
+	case err == nil:
+		// A previous run's key change succeeded but we didn't get to
+		// promote the new key. Just finish the promotion below.
+		s.Logf("new ACME account key is already registered")
+	case err != acme.ErrNoAccount:
+		return nil, fmt.Errorf("acme.GetReg with new key: %w", err)
+	default:
+		switch _, err := old.GetReg(ctx, "" /* pre-RFC param */); {
+		case err == acme.ErrNoAccount:
+			// Nothing to migrate; initACMEReg will register the new key.
+			s.Logf("no ACME account for weak key; replacing it without a key change")
+		case err != nil:
+			return nil, fmt.Errorf("acme.GetReg with old key: %w", err)
+		default:
+			if err := old.AccountKeyRollover(ctx, nextKey); err != nil {
+				return nil, fmt.Errorf("acme.AccountKeyRollover: %w", err)
+			}
+			s.Logf("ACME account key rollover succeeded")
+		}
+	}
+
+	// Promote the key to the current ACME key slot.
+	if err := s.putACMEKey(ctx, curName, nextKey); err != nil {
+		return nil, fmt.Errorf("promoting new ACME account key: %w", err)
+	}
+
+	// Delete the -next key now that we've promoted it.
+	if err := s.SetecClient.Delete(ctx, nextName); err != nil {
+		return nil, fmt.Errorf("deleting %q: %w", nextName, err)
+	}
+	return next, nil
 }
 
 func (s *Server) initACMEReg(ctx context.Context, ac *acme.Client) error {
@@ -678,8 +787,8 @@ func (cu *certUpdateCheck) updateIfNeeded(ctx context.Context, prev *certUpdateR
 			res.SecretVersion = sec.Version
 			res.CertMeta = m
 			return res, nil
-		case err == errNeedNewCert:
-			cu.Logf("insufficient remaining time; fetching a new one")
+		case errors.Is(err, errNeedNewCert):
+			cu.Logf("fetching a new cert: %v", err)
 		default:
 			cu.Logf("failed to parse cached cert: %v", err)
 		}
@@ -920,15 +1029,67 @@ func (cu *certUpdateCheck) finishACME(ctx context.Context, ci *acmeChallengeInfo
 	return pemBuf.Bytes(), nil
 }
 
+// Minimum key strengths. Keys weaker than these (including P-256 and RSA-2048,
+// which older versions of scertecd generated) are considered unsafe and are
+// replaced immediately rather than waiting for their normal renewal time.
+//
+// Let's Encrypt doesn't accept P-521 keys in CSRs or for ACME accounts, so
+// public certs are capped at P-384. ACME account keys use ML-DSA-44, which
+// Let's Encrypt accepts for accounts (but not yet for certs).
+const (
+	minRSABits          = 4096
+	minPublicECDSABits  = 384 // P-384; the strongest curve Let's Encrypt accepts
+	minPrivateECDSABits = 521 // P-521
+)
+
+func minECDSABits(privateCA bool) int {
+	if privateCA {
+		return minPrivateECDSABits
+	}
+	return minPublicECDSABits
+}
+
 func (cu *certUpdateCheck) genCertPrivateKey() (crypto.Signer, error) {
 	switch cu.dt.typ {
 	case RSACert:
-		return rsa.GenerateKey(rand.Reader, 2048)
+		return rsa.GenerateKey(rand.Reader, minRSABits)
 	case ECDSACert:
-		return ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		if cu.dt.privateCA {
+			return ecdsa.GenerateKey(elliptic.P521(), rand.Reader)
+		}
+		return ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
 	default:
 		return nil, fmt.Errorf("invalid cert type %q", cu.dt.typ)
 	}
+}
+
+// weakKeyReason reports why pub is weaker than the minimum key strength
+// policy, or the empty string if pub is acceptable. ECDSA keys must use a
+// curve of at least minECDSABits bits.
+func weakKeyReason(pub crypto.PublicKey, minECDSABits int) string {
+	switch pub := pub.(type) {
+	case *rsa.PublicKey:
+		if n := pub.N.BitLen(); n < minRSABits {
+			return fmt.Sprintf("RSA-%d key is below the RSA-%d minimum", n, minRSABits)
+		}
+	case *ecdsa.PublicKey:
+		if n := pub.Curve.Params().BitSize; n < minECDSABits {
+			return fmt.Sprintf("ECDSA %s key is below the %d-bit curve minimum", pub.Curve.Params().Name, minECDSABits)
+		}
+	case ed25519.PublicKey:
+		// Not something we generate, but not weak either.
+	default:
+		return fmt.Sprintf("unsupported key type %T", pub)
+	}
+	return ""
+}
+
+// isWeakACMEKey reports whether k should be rotated to a new ML-DSA-44 ACME
+// account key. Any non-ML-DSA key (such as the P-256 keys created by older
+// versions of scertecd) counts as weak.
+func isWeakACMEKey(k crypto.Signer) bool {
+	_, ok := k.Public().(*mldsa.PublicKey)
+	return !ok
 }
 
 var errNeedNewCert = errors.New("need new cert")
@@ -997,8 +1158,9 @@ func (m *certMeta) RenewalTime() time.Time {
 
 // parseCertMeta parses the PEM of a previously-stored key+cert(s) in setec
 // and returns metadata about the validity window of the cert(s).
-// If we're over 2/3rds of the way through its validity period, it returns
-// it returns (non-nil, errNeedNewCert).
+// If we're over 2/3rds of the way through its validity period, the issuer
+// type changed, or the cert's key is weaker than our minimum key strength
+// policy, it returns (non-nil, an error wrapping errNeedNewCert).
 func (s *Server) parseCertMeta(p []byte, wantPrivateCA bool) (*certMeta, error) {
 	m := &certMeta{}
 	var blocks []*pem.Block
@@ -1050,14 +1212,19 @@ func (s *Server) parseCertMeta(p []byte, wantPrivateCA bool) (*certMeta, error) 
 	isLECert := strings.Contains(m.Leaf.Issuer.Organization[0], "Let's Encrypt")
 	// If the expected issuer changed, generate a new certificate right away.
 	if !wantPrivateCA != isLECert {
-		return m, errNeedNewCert
+		return m, fmt.Errorf("%w: issuer changed", errNeedNewCert)
+	}
+	// If the cert uses a key that's no longer considered safe, replace it
+	// right away rather than waiting for its renewal time.
+	if why := weakKeyReason(m.Leaf.PublicKey, minECDSABits(wantPrivateCA)); why != "" {
+		return m, fmt.Errorf("%w: %s", errNeedNewCert, why)
 	}
 	if isLECert && len(certBlocks) < 2 {
 		return nil, errors.New("expected at least two certs (leaf + issuer) for Let's Encrypt cert")
 	}
 
 	if s.Now().After(m.RenewalTime()) {
-		return m, errNeedNewCert
+		return m, fmt.Errorf("%w: insufficient remaining time", errNeedNewCert)
 	}
 	return m, nil
 }
@@ -1072,7 +1239,7 @@ func certRequest(key crypto.Signer, cn string, ext []pkix.Extension, san ...stri
 	return x509.CreateCertificateRequest(rand.Reader, req, key)
 }
 
-// parsePrivateKey is a copy of x/crypto/acme's parsePrivateKey.
+// parsePrivateKey is a copy of x/crypto/acme's parsePrivateKey, plus ML-DSA.
 //
 // Attempt to parse the given private key DER block. OpenSSL 0.9.8 generates
 // PKCS#1 private keys by default, while OpenSSL 1.0.0 generates PKCS#8 keys.
@@ -1088,6 +1255,8 @@ func parsePrivateKey(der []byte) (crypto.Signer, error) {
 		case *rsa.PrivateKey:
 			return key, nil
 		case *ecdsa.PrivateKey:
+			return key, nil
+		case *mldsa.PrivateKey:
 			return key, nil
 		default:
 			return nil, errors.New("unknown private key type in PKCS#8 wrapping")
@@ -1119,6 +1288,14 @@ func encodePrivateKeyPEM(w io.Writer, key crypto.Signer) error {
 		b := x509.MarshalPKCS1PrivateKey(key)
 		pb := &pem.Block{Type: "RSA PRIVATE KEY", Bytes: b}
 		if err := pem.Encode(w, pb); err != nil {
+			return err
+		}
+	case *mldsa.PrivateKey:
+		b, err := x509.MarshalPKCS8PrivateKey(key)
+		if err != nil {
+			return err
+		}
+		if err := pem.Encode(w, &pem.Block{Type: "PRIVATE KEY", Bytes: b}); err != nil {
 			return err
 		}
 	default:

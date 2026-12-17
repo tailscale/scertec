@@ -2,19 +2,31 @@ package scertecd
 
 import (
 	"bytes"
+	"crypto"
+	"crypto/ecdsa"
 	"crypto/ed25519"
+	"crypto/elliptic"
+	"crypto/mldsa"
 	crand "crypto/rand"
+	"crypto/rsa"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/base64"
+	"encoding/json"
 	"encoding/pem"
+	"errors"
+	"fmt"
 	"io"
 	"log"
 	"math"
 	"math/big"
+	"net/http"
 	"net/http/httptest"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/tailscale/scertec/scertecd/internal/acme"
 
 	"github.com/tailscale/setec/client/setec"
 	"github.com/tailscale/setec/setectest"
@@ -123,7 +135,7 @@ func TestParseCertMetaIssuerChange(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected error parsing LE cert as private CA, got nil")
 	}
-	if err != errNeedNewCert {
+	if !errors.Is(err, errNeedNewCert) {
 		t.Fatalf("expected errNeedNewCert, got: %v", err)
 	}
 }
@@ -206,5 +218,449 @@ func TestPrivateCARenewal(t *testing.T) {
 	}
 	if _, err := meta.Leaf.Verify(opts); err != nil {
 		t.Fatalf("failed to verify leaf certificate against root: %v", err)
+	}
+
+	// private CA ECDSA certs must use P-521
+	pub, ok := meta.Leaf.PublicKey.(*ecdsa.PublicKey)
+	if !ok || pub.Curve != elliptic.P521() {
+		t.Fatalf("leaf key = %T %v; want ECDSA P-521", meta.Leaf.PublicKey, meta.Leaf.PublicKey)
+	}
+}
+
+func mustECDSA(t *testing.T, c elliptic.Curve) *ecdsa.PrivateKey {
+	t.Helper()
+	k, err := ecdsa.GenerateKey(c, crand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return k
+}
+
+func mustMLDSA(t *testing.T) *mldsa.PrivateKey {
+	t.Helper()
+	k, err := mldsa.GenerateKey(mldsa.MLDSA44())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return k
+}
+
+func mustRSA(t *testing.T, bits int) *rsa.PrivateKey {
+	t.Helper()
+	k, err := rsa.GenerateKey(crand.Reader, bits)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return k
+}
+
+// leafPEM returns a key+cert(s) PEM bundle for a leaf cert using key, signed
+// by a test CA with the given name. The CA cert is appended as the issuer.
+func leafPEM(t *testing.T, caName string, key crypto.Signer) []byte {
+	t.Helper()
+	caPriv, caCert := rootCA(t, caName)
+	leaf := x509.Certificate{
+		SerialNumber: randSerial(t),
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(60 * 24 * time.Hour),
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	der, err := x509.CreateCertificate(crand.Reader, &leaf, caCert, key.Public(), caPriv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var buf bytes.Buffer
+	if err := encodePrivateKeyPEM(&buf, key); err != nil {
+		t.Fatal(err)
+	}
+	pem.Encode(&buf, &pem.Block{Type: "CERTIFICATE", Bytes: der})
+	pem.Encode(&buf, &pem.Block{Type: "CERTIFICATE", Bytes: caCert.Raw})
+	return buf.Bytes()
+}
+
+func TestParseCertMetaWeakKey(t *testing.T) {
+	p256 := mustECDSA(t, elliptic.P256())
+	p384 := mustECDSA(t, elliptic.P384())
+	p521 := mustECDSA(t, elliptic.P521())
+	rsa2048 := mustRSA(t, 2048)
+	rsa4096 := mustRSA(t, 4096)
+
+	tests := []struct {
+		name      string
+		key       crypto.Signer
+		privateCA bool
+		wantNew   bool
+	}{
+		{"public-p256", p256, false, true},
+		{"public-p384", p384, false, false},
+		{"public-p521", p521, false, false},
+		{"public-rsa2048", rsa2048, false, true},
+		{"public-rsa4096", rsa4096, false, false},
+		{"private-p256", p256, true, true},
+		{"private-p384", p384, true, true},
+		{"private-p521", p521, true, false},
+		{"private-rsa2048", rsa2048, true, true},
+		{"private-rsa4096", rsa4096, true, false},
+	}
+	s := &Server{Now: time.Now}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			caName := "Let's Encrypt"
+			if tt.privateCA {
+				caName = "Tailscale Root CA"
+			}
+			m, err := s.parseCertMeta(leafPEM(t, caName, tt.key), tt.privateCA)
+			if m == nil {
+				t.Fatalf("got nil cert meta; err=%v", err)
+			}
+			if tt.wantNew {
+				if !errors.Is(err, errNeedNewCert) {
+					t.Fatalf("err = %v; want errNeedNewCert", err)
+				}
+			} else if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+		})
+	}
+}
+
+func TestGenCertPrivateKey(t *testing.T) {
+	for _, tt := range []struct {
+		typ       CertType
+		privateCA bool
+		want      string
+	}{
+		{ECDSACert, false, "P-384"},
+		{ECDSACert, true, "P-521"},
+		{RSACert, false, "RSA-4096"},
+		{RSACert, true, "RSA-4096"},
+	} {
+		cu := &certUpdateCheck{dt: domainAndType{typ: tt.typ, privateCA: tt.privateCA}}
+		k, err := cu.genCertPrivateKey()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got string
+		switch pub := k.Public().(type) {
+		case *ecdsa.PublicKey:
+			got = pub.Curve.Params().Name
+		case *rsa.PublicKey:
+			got = fmt.Sprintf("RSA-%d", pub.N.BitLen())
+		}
+		if got != tt.want {
+			t.Errorf("%v privateCA=%v: got %s; want %s", tt.typ, tt.privateCA, got, tt.want)
+		}
+		if why := weakKeyReason(k.Public(), minECDSABits(tt.privateCA)); why != "" {
+			t.Errorf("%v privateCA=%v: generated key considered weak: %s", tt.typ, tt.privateCA, why)
+		}
+	}
+}
+
+// fakeACME is a minimal RFC 8555 ACME server supporting just account
+// registration, lookup, and key change. It doesn't verify JWS signatures.
+type fakeACME struct {
+	t   *testing.T
+	srv *httptest.Server
+
+	mu         sync.Mutex
+	accounts   map[string]string // JWK JSON => account URL
+	nAccounts  int
+	keyChanges int
+}
+
+func newFakeACME(t *testing.T) *fakeACME {
+	f := &fakeACME{t: t, accounts: map[string]string{}}
+	f.srv = httptest.NewServer(http.HandlerFunc(f.serveHTTP))
+	t.Cleanup(f.srv.Close)
+	return f
+}
+
+func (f *fakeACME) dirURL() string { return f.srv.URL + "/dir" }
+
+type fakeJWS struct {
+	Protected struct {
+		JWK json.RawMessage `json:"jwk"`
+		KID string          `json:"kid"`
+	}
+	Payload []byte
+}
+
+func decodeFakeJWS(b []byte) (*fakeJWS, error) {
+	var raw struct {
+		Protected string `json:"protected"`
+		Payload   string `json:"payload"`
+	}
+	if err := json.Unmarshal(b, &raw); err != nil {
+		return nil, err
+	}
+	ph, err := base64.RawURLEncoding.DecodeString(raw.Protected)
+	if err != nil {
+		return nil, err
+	}
+	j := &fakeJWS{}
+	if err := json.Unmarshal(ph, &j.Protected); err != nil {
+		return nil, err
+	}
+	j.Payload, err = base64.RawURLEncoding.DecodeString(raw.Payload)
+	return j, err
+}
+
+func acmeProblem(w http.ResponseWriter, code int, typ string) {
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(code)
+	fmt.Fprintf(w, `{"type":%q}`, "urn:ietf:params:acme:error:"+typ)
+}
+
+func (f *fakeACME) serveHTTP(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Replay-Nonce", fmt.Sprintf("nonce-%d", time.Now().UnixNano()))
+	switch r.URL.Path {
+	case "/dir":
+		u := f.srv.URL
+		fmt.Fprintf(w, `{"newNonce":%q,"newAccount":%q,"newOrder":%q,"keyChange":%q}`,
+			u+"/nonce", u+"/new-acct", u+"/new-order", u+"/key-change")
+		return
+	case "/nonce":
+		return
+	}
+
+	body, _ := io.ReadAll(r.Body)
+	j, err := decodeFakeJWS(body)
+	if err != nil {
+		acmeProblem(w, 400, "malformed")
+		return
+	}
+
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	switch r.URL.Path {
+	case "/new-acct":
+		var req struct {
+			OnlyReturnExisting bool `json:"onlyReturnExisting"`
+		}
+		json.Unmarshal(j.Payload, &req)
+		jwk := string(j.Protected.JWK)
+		acct, ok := f.accounts[jwk]
+		code := http.StatusOK
+		if !ok {
+			if req.OnlyReturnExisting {
+				acmeProblem(w, 400, "accountDoesNotExist")
+				return
+			}
+			f.nAccounts++
+			acct = fmt.Sprintf("%s/acct/%d", f.srv.URL, f.nAccounts)
+			f.accounts[jwk] = acct
+			code = http.StatusCreated
+		}
+		w.Header().Set("Location", acct)
+		w.WriteHeader(code)
+		io.WriteString(w, `{"status":"valid"}`)
+	case "/key-change":
+		inner, err := decodeFakeJWS(j.Payload)
+		if err != nil {
+			acmeProblem(w, 400, "malformed")
+			return
+		}
+		var req struct {
+			Account string          `json:"account"`
+			OldKey  json.RawMessage `json:"oldKey"`
+		}
+		if err := json.Unmarshal(inner.Payload, &req); err != nil {
+			acmeProblem(w, 400, "malformed")
+			return
+		}
+		if req.Account != j.Protected.KID || f.accounts[string(req.OldKey)] != req.Account {
+			acmeProblem(w, 403, "unauthorized")
+			return
+		}
+		newJWK := string(inner.Protected.JWK)
+		if _, ok := f.accounts[newJWK]; ok {
+			acmeProblem(w, 409, "conflict")
+			return
+		}
+		delete(f.accounts, string(req.OldKey))
+		f.accounts[newJWK] = req.Account
+		f.keyChanges++
+		io.WriteString(w, `{"status":"valid"}`)
+	default:
+		http.NotFound(w, r)
+	}
+}
+
+// register registers key with the fake ACME server, returning the account URL.
+func (f *fakeACME) register(t *testing.T, key crypto.Signer) string {
+	t.Helper()
+	ac := &acme.Client{Key: key, DirectoryURL: f.dirURL()}
+	a, err := ac.Register(t.Context(), &acme.Account{}, acme.AcceptTOS)
+	if err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+	return a.URI
+}
+
+func newACMETestServer(t *testing.T, dirURL string) (*Server, setec.Client) {
+	t.Helper()
+	db := setectest.NewDB(t, nil)
+	ss := setectest.NewServer(t, db, nil)
+	hs := httptest.NewServer(ss.Mux)
+	t.Cleanup(hs.Close)
+	st := setec.Client{Server: hs.URL, DoHTTP: hs.Client().Do}
+	return &Server{
+		SetecClient:      st,
+		Prefix:           "test/scertec/",
+		Logf:             t.Logf,
+		acmeDirectoryURL: dirURL,
+	}, st
+}
+
+func putKey(t *testing.T, st setec.Client, name string, key crypto.Signer) {
+	t.Helper()
+	var buf bytes.Buffer
+	if err := encodePrivateKeyPEM(&buf, key); err != nil {
+		t.Fatal(err)
+	}
+	v, err := st.Put(t.Context(), name, buf.Bytes())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.Activate(t.Context(), name, v); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// checkACMEKey checks that the stored ACME key is an ML-DSA-44 key
+// registered to wantAcct, and that no pending key is left behind.
+func checkACMEKey(t *testing.T, dirURL string, st setec.Client, wantAcct string) {
+	t.Helper()
+	sec, err := st.Get(t.Context(), "test/scertec/acme-key")
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, _ := pem.Decode(sec.Value)
+	key, err := parsePrivateKey(b.Bytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if isWeakACMEKey(key) {
+		t.Fatalf("stored ACME key is weak: %T", key.Public())
+	}
+	a, err := (&acme.Client{Key: key, DirectoryURL: dirURL}).GetReg(t.Context(), "")
+	if err != nil {
+		t.Fatalf("GetReg with stored key: %v", err)
+	}
+	if wantAcct != "" && a.URI != wantAcct {
+		t.Errorf("account = %q; want %q", a.URI, wantAcct)
+	}
+	if _, err := st.Get(t.Context(), "test/scertec/acme-key-next"); err == nil {
+		t.Errorf("acme-key-next still exists after rotation")
+	}
+}
+
+func TestACMEKeyNew(t *testing.T) {
+	f := newFakeACME(t)
+	s, st := newACMETestServer(t, f.dirURL())
+	if _, err := s.getACMEClient(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	checkACMEKey(t, f.dirURL(), st, "")
+	if f.keyChanges != 0 {
+		t.Errorf("keyChanges = %d; want 0", f.keyChanges)
+	}
+}
+
+func TestACMEKeyRotateP256(t *testing.T) {
+	testACMEKeyRotate(t, mustECDSA(t, elliptic.P256()))
+}
+
+func TestACMEKeyRotateRSA4096(t *testing.T) {
+	testACMEKeyRotate(t, mustRSA(t, 4096))
+}
+
+func testACMEKeyRotate(t *testing.T, old crypto.Signer) {
+	f := newFakeACME(t)
+	s, st := newACMETestServer(t, f.dirURL())
+
+	acct := f.register(t, old)
+	putKey(t, st, "test/scertec/acme-key", old)
+
+	ac, err := s.getACMEClient(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if isWeakACMEKey(ac.Key) {
+		t.Fatalf("client still using weak key")
+	}
+	checkACMEKey(t, f.dirURL(), st, acct)
+	if f.keyChanges != 1 {
+		t.Errorf("keyChanges = %d; want 1", f.keyChanges)
+	}
+	if f.nAccounts != 1 {
+		t.Errorf("nAccounts = %d; want 1 (account should be migrated, not recreated)", f.nAccounts)
+	}
+
+	// A restarted server shouldn't rotate again.
+	s2 := &Server{
+		SetecClient:      st,
+		Prefix:           s.Prefix,
+		Logf:             t.Logf,
+		acmeDirectoryURL: f.dirURL(),
+	}
+	if _, err := s2.getACMEClient(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if f.keyChanges != 1 {
+		t.Errorf("after restart keyChanges = %d; want 1", f.keyChanges)
+	}
+}
+
+// TestACMEKeyRotateResume simulates a crash after the CA accepted the key
+// change but before the new key replaced the old one in setec.
+func TestACMEKeyRotateResume(t *testing.T) {
+	f := newFakeACME(t)
+	s, st := newACMETestServer(t, f.dirURL())
+
+	old := mustECDSA(t, elliptic.P256())
+	acct := f.register(t, old)
+	putKey(t, st, "test/scertec/acme-key", old)
+
+	next := mustMLDSA(t)
+	putKey(t, st, "test/scertec/acme-key-next", next)
+	oc := &acme.Client{Key: old, DirectoryURL: f.dirURL()}
+	if _, err := oc.GetReg(t.Context(), ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := oc.AccountKeyRollover(t.Context(), next); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := s.getACMEClient(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	checkACMEKey(t, f.dirURL(), st, acct)
+	if f.keyChanges != 1 {
+		t.Errorf("keyChanges = %d; want 1", f.keyChanges)
+	}
+	if f.nAccounts != 1 {
+		t.Errorf("nAccounts = %d; want 1", f.nAccounts)
+	}
+}
+
+// TestACMEKeyRotatePendingNotApplied simulates a crash after the new key was
+// stored but before the key change was sent.
+func TestACMEKeyRotatePendingNotApplied(t *testing.T) {
+	f := newFakeACME(t)
+	s, st := newACMETestServer(t, f.dirURL())
+
+	old := mustECDSA(t, elliptic.P256())
+	acct := f.register(t, old)
+	putKey(t, st, "test/scertec/acme-key", old)
+	putKey(t, st, "test/scertec/acme-key-next", mustMLDSA(t))
+
+	if _, err := s.getACMEClient(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	checkACMEKey(t, f.dirURL(), st, acct)
+	if f.keyChanges != 1 {
+		t.Errorf("keyChanges = %d; want 1", f.keyChanges)
 	}
 }
