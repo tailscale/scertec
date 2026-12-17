@@ -8,6 +8,7 @@ import (
 	"crypto"
 	"crypto/ecdsa"
 	"crypto/hmac"
+	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha256"
@@ -64,7 +65,7 @@ func jwsEncodeJSON(claimset interface{}, key crypto.Signer, kid KeyID, nonce, ur
 		return nil, errors.New("nil key")
 	}
 	alg, sha := jwsHasher(key.Public())
-	if alg == "" || !sha.Available() {
+	if alg == "" || (sha != 0 && !sha.Available()) {
 		return nil, ErrUnsupportedKey
 	}
 	headers := struct {
@@ -152,7 +153,7 @@ func jwsWithMAC(key []byte, kid, url string, rawPayload []byte) (*jsonWebSignatu
 	}, nil
 }
 
-// jwkEncode encodes public part of an RSA or ECDSA key into a JWK.
+// jwkEncode encodes public part of an RSA, ECDSA, or ML-DSA key into a JWK.
 // The result is also suitable for creating a JWK thumbprint.
 // https://tools.ietf.org/html/rfc7517
 func jwkEncode(pub crypto.PublicKey) (string, error) {
@@ -189,6 +190,14 @@ func jwkEncode(pub crypto.PublicKey) (string, error) {
 			base64.RawURLEncoding.EncodeToString(x),
 			base64.RawURLEncoding.EncodeToString(y),
 		), nil
+	case *mldsa.PublicKey:
+		// https://www.rfc-editor.org/rfc/rfc9964.html#section-4
+		// Field order is important.
+		// See https://tools.ietf.org/html/rfc7638#section-3.3 for details.
+		return fmt.Sprintf(`{"alg":"%s","kty":"AKP","pub":"%s"}`,
+			pub.Parameters().String(),
+			base64.RawURLEncoding.EncodeToString(pub.Bytes()),
+		), nil
 	}
 	return "", ErrUnsupportedKey
 }
@@ -218,13 +227,18 @@ func jwsSign(key crypto.Signer, hash crypto.Hash, payload []byte) ([]byte, error
 		copy(sig[size-len(rb):], rb)
 		copy(sig[size*2-len(sb):], sb)
 		return sig, nil
+	case *mldsa.PublicKey:
+		// Pure ML-DSA over the JWS signing input with an empty context,
+		// per https://www.rfc-editor.org/rfc/rfc9964.html#section-3.
+		return key.Sign(rand.Reader, payload, &mldsa.Options{})
 	}
 	return nil, ErrUnsupportedKey
 }
 
 // jwsHasher indicates suitable JWS algorithm name and a hash function
 // to use for signing a digest with the provided key.
-// It returns ("", 0) if the key is not supported.
+// It returns ("", 0) if the key is not supported. ML-DSA keys sign the
+// message directly, so they return a zero hash with a non-empty name.
 func jwsHasher(pub crypto.PublicKey) (string, crypto.Hash) {
 	switch pub := pub.(type) {
 	case *rsa.PublicKey:
@@ -237,6 +251,11 @@ func jwsHasher(pub crypto.PublicKey) (string, crypto.Hash) {
 			return "ES384", crypto.SHA384
 		case "P-521":
 			return "ES512", crypto.SHA512
+		}
+	case *mldsa.PublicKey:
+		switch name := pub.Parameters().String(); name {
+		case "ML-DSA-44", "ML-DSA-65", "ML-DSA-87":
+			return name, 0
 		}
 	}
 	return "", 0

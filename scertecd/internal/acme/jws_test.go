@@ -8,6 +8,7 @@ import (
 	"crypto"
 	"crypto/ecdsa"
 	"crypto/elliptic"
+	"crypto/mldsa"
 	"crypto/rsa"
 	"crypto/sha256"
 	"crypto/x509"
@@ -580,5 +581,70 @@ func TestJWKThumbprintErrUnsupportedKey(t *testing.T) {
 	_, err := JWKThumbprint(struct{}{})
 	if err != ErrUnsupportedKey {
 		t.Errorf("err = %q; want %q", err, ErrUnsupportedKey)
+	}
+}
+
+func TestJWSEncodeJSONMLDSA(t *testing.T) {
+	key, err := mldsa.GenerateKey(mldsa.MLDSA44())
+	if err != nil {
+		t.Fatal(err)
+	}
+	claims := struct{ Msg string }{"Hello JWS"}
+	b, err := jwsEncodeJSON(claims, key, noKeyID, "nonce", "url")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var jws struct{ Protected, Payload, Signature string }
+	if err := json.Unmarshal(b, &jws); err != nil {
+		t.Fatal(err)
+	}
+
+	ph, err := base64.RawURLEncoding.DecodeString(jws.Protected)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var head struct {
+		Alg string
+		JWK struct{ Alg, Kty, Pub string }
+	}
+	if err := json.Unmarshal(ph, &head); err != nil {
+		t.Fatal(err)
+	}
+	if head.Alg != "ML-DSA-44" {
+		t.Errorf("alg = %q; want ML-DSA-44", head.Alg)
+	}
+	if head.JWK.Kty != "AKP" || head.JWK.Alg != "ML-DSA-44" {
+		t.Errorf("jwk = %+v; want kty AKP, alg ML-DSA-44", head.JWK)
+	}
+	if want := base64.RawURLEncoding.EncodeToString(key.PublicKey().Bytes()); head.JWK.Pub != want {
+		t.Errorf("jwk pub doesn't match public key")
+	}
+
+	sig, err := base64.RawURLEncoding.DecodeString(jws.Signature)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(sig) != mldsa.MLDSA44().SignatureSize() {
+		t.Errorf("signature length = %d; want %d", len(sig), mldsa.MLDSA44().SignatureSize())
+	}
+	if err := mldsa.Verify(key.PublicKey(), []byte(jws.Protected+"."+jws.Payload), sig, nil); err != nil {
+		t.Errorf("signature doesn't verify with an empty context: %v", err)
+	}
+}
+
+func TestJWKThumbprintMLDSA(t *testing.T) {
+	// Example key from RFC 9964 Figure 1: ML-DSA-44 with an all-zero seed,
+	// whose "kid" is its RFC 7638 thumbprint.
+	key, err := mldsa.NewPrivateKey(mldsa.MLDSA44(), make([]byte, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	const want = "T4xl70S7MT6Zeq6r9V9fPJGVn76wfnXJ21-gyo0Gu6o"
+	got, err := JWKThumbprint(key.Public())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != want {
+		t.Errorf("thumbprint = %q; want %q", got, want)
 	}
 }

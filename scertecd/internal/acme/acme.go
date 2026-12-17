@@ -2,6 +2,13 @@
 // Use of this source code is governed by a BSD-style
 // license that can be found in the LICENSE file.
 
+// This is a fork of golang.org/x/crypto/acme at v0.62.0 that adds support
+// for ML-DSA account keys (RFC 9964) in jws.go, which Let's Encrypt accepts
+// but x/crypto/acme doesn't yet support.
+//
+// TODO: delete this fork and go back to golang.org/x/crypto/acme once it
+// supports ML-DSA account keys.
+
 // Package acme provides an implementation of the
 // Automatic Certificate Management Environment (ACME) spec,
 // most famously used by Let's Encrypt.
