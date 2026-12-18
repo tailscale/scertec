@@ -29,6 +29,7 @@ import (
 	"crypto/sha256"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/binary"
 	"encoding/pem"
 	"errors"
 	"expvar"
@@ -816,8 +817,8 @@ func (cu *certUpdateCheck) updateIfNeeded(ctx context.Context, prev *certUpdateR
 			res.SecretVersion = sec.Version
 			res.CertMeta = m
 			return res, nil
-		case err == errNeedNewCert:
-			cu.Logf("insufficient remaining time; fetching a new one")
+		case errors.Is(err, errNeedNewCert):
+			cu.Logf("fetching a new cert: %v", err)
 		default:
 			cu.Logf("failed to parse cached cert: %v", err)
 		}
@@ -1058,15 +1059,78 @@ func (cu *certUpdateCheck) finishACME(ctx context.Context, ci *acmeChallengeInfo
 	return pemBuf.Bytes(), nil
 }
 
+// Minimum key strengths. Certs with keys weaker than these (including P-256
+// and RSA-2048, which older versions of scertecd generated) are replaced before
+// their normal renewal time; see weakKeyReplacePeriod.
+//
+// Let's Encrypt doesn't accept P-521 keys in CSRs, so public certs are capped
+// at P-384.
+const (
+	minRSABits          = 4096
+	minPublicECDSABits  = 384 // P-384; the strongest curve Let's Encrypt accepts
+	minPrivateECDSABits = 521 // P-521
+)
+
+func minECDSABits(privateCA bool) int {
+	if privateCA {
+		return minPrivateECDSABits
+	}
+	return minPublicECDSABits
+}
+
+// Certs with weak keys are replaced early, but not all at once: each one is
+// replaced during its own weakKeyReplaceWindow-long window, which recurs every
+// weakKeyReplacePeriod at an offset derived from a hash of the cert. This needs
+// no state, so restarting scertecd doesn't cause a burst of replacements, and
+// all weak certs are replaced within weakKeyReplacePeriod.
+const (
+	weakKeyReplacePeriod = 24 * time.Hour
+	weakKeyReplaceWindow = time.Hour // much longer than renewCertLoop's retry interval
+)
+
+// inWeakKeyReplaceWindow reports whether now is within leaf's replacement
+// window. See weakKeyReplacePeriod.
+func inWeakKeyReplaceWindow(leaf *x509.Certificate, now time.Time) bool {
+	sum := sha256.Sum256(leaf.Raw)
+	offset := time.Duration(binary.BigEndian.Uint64(sum[:]) % uint64(weakKeyReplacePeriod))
+	sinceStart := (time.Duration(now.UnixNano()) - offset) % weakKeyReplacePeriod
+	if sinceStart < 0 {
+		sinceStart += weakKeyReplacePeriod
+	}
+	return sinceStart < weakKeyReplaceWindow
+}
+
 func (cu *certUpdateCheck) genCertPrivateKey() (crypto.Signer, error) {
 	switch cu.dt.typ {
 	case RSACert:
-		return rsa.GenerateKey(rand.Reader, 2048)
+		return rsa.GenerateKey(rand.Reader, minRSABits)
 	case ECDSACert:
-		return ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		if cu.dt.privateCA {
+			return ecdsa.GenerateKey(elliptic.P521(), rand.Reader)
+		}
+		return ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
 	default:
 		return nil, fmt.Errorf("invalid cert type %q", cu.dt.typ)
 	}
+}
+
+// weakKeyReason reports why pub is weaker than the minimum key strength
+// policy, or the empty string if pub is acceptable. ECDSA keys must use a
+// curve of at least minECDSABits bits, and RSA keys minRSABits.
+func weakKeyReason(pub crypto.PublicKey, minECDSABits int) string {
+	switch pub := pub.(type) {
+	case *rsa.PublicKey:
+		if n := pub.N.BitLen(); n < minRSABits {
+			return fmt.Sprintf("RSA-%d key is below the RSA-%d minimum", n, minRSABits)
+		}
+	case *ecdsa.PublicKey:
+		if n := pub.Curve.Params().BitSize; n < minECDSABits {
+			return fmt.Sprintf("ECDSA %s key is below the %d-bit curve minimum", pub.Curve.Params().Name, minECDSABits)
+		}
+	default:
+		return fmt.Sprintf("unsupported key type %T", pub)
+	}
+	return ""
 }
 
 // isWeakACMEKey reports whether k should be rotated to a new ML-DSA-44 ACME
@@ -1143,8 +1207,10 @@ func (m *certMeta) RenewalTime() time.Time {
 
 // parseCertMeta parses the PEM of a previously-stored key+cert(s) in setec
 // and returns metadata about the validity window of the cert(s).
-// If we're over 2/3rds of the way through its validity period, it returns
-// it returns (non-nil, errNeedNewCert).
+// If we're over 2/3rds of the way through its validity period, the issuer
+// type changed, or the cert's key is weaker than our minimum key strength
+// policy and it's in its replacement window, it returns (non-nil, an error
+// wrapping errNeedNewCert).
 func (s *Server) parseCertMeta(p []byte, wantPrivateCA bool) (*certMeta, error) {
 	m := &certMeta{}
 	var blocks []*pem.Block
@@ -1196,14 +1262,21 @@ func (s *Server) parseCertMeta(p []byte, wantPrivateCA bool) (*certMeta, error) 
 	isLECert := strings.Contains(m.Leaf.Issuer.Organization[0], "Let's Encrypt")
 	// If the expected issuer changed, generate a new certificate right away.
 	if !wantPrivateCA != isLECert {
-		return m, errNeedNewCert
+		return m, fmt.Errorf("%w: issuer changed", errNeedNewCert)
 	}
 	if isLECert && len(certBlocks) < 2 {
 		return nil, errors.New("expected at least two certs (leaf + issuer) for Let's Encrypt cert")
 	}
 
-	if s.Now().After(m.RenewalTime()) {
-		return m, errNeedNewCert
+	now := s.Now()
+	if now.After(m.RenewalTime()) {
+		return m, fmt.Errorf("%w: insufficient remaining time", errNeedNewCert)
+	}
+
+	// If the cert uses a key that's no longer considered safe, replace it
+	// during its replacement window rather than waiting for its renewal time.
+	if why := weakKeyReason(m.Leaf.PublicKey, minECDSABits(wantPrivateCA)); why != "" && inWeakKeyReplaceWindow(m.Leaf, now) {
+		return m, fmt.Errorf("%w: %s", errNeedNewCert, why)
 	}
 	return m, nil
 }
