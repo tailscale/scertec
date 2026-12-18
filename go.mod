@@ -4,6 +4,7 @@ go 1.27.4
 
 require (
 	github.com/aws/aws-sdk-go v1.49.21
+	github.com/tailscale/golang-x-crypto v0.0.0-20261218171617-ed2ea0d5c911
 	github.com/tailscale/setec v0.0.0-20260824224040-f8d7a936837c
 	golang.org/x/crypto v0.59.0
 )
