@@ -69,6 +69,8 @@ github.com/pmezard/go-difflib v1.0.1-0.20181226105442-5d4384ee4fb2/go.mod h1:iKH
 github.com/rogpeppe/go-internal v1.16.0 h1:O9DK+vNMDVGLr2BeZqmpLeMjiMNkuXfcqntWbZV6S5g=
 github.com/rogpeppe/go-internal v1.16.0/go.mod h1:DrUVZyrJU+txYW5/1kwtXQSMFio52ZOxX7yM1VHvnxs=
 github.com/stretchr/objx v0.1.0/go.mod h1:HFkY916IF+rwdDfMAkV7OtwuqBVzrE8GR6GFx+wExME=
+github.com/tailscale/golang-x-crypto v0.0.0-20261218171617-ed2ea0d5c911 h1:5L4NCUkTREBHLY0ZV7tMBtt2FCoLy9fzRWDZCYbsmAo=
+github.com/tailscale/golang-x-crypto v0.0.0-20261218171617-ed2ea0d5c911/go.mod h1:628hBN3+ypQ4OKNjRLsyRMRcQfwbLsyIKY1erZy6hNg=
 github.com/tailscale/setec v0.0.0-20260824224040-f8d7a936837c h1:J0aTCtzXxik475w8EXUbP/0LK6l3+06MwWdybrsXOmM=
 github.com/tailscale/setec v0.0.0-20260824224040-f8d7a936837c/go.mod h1:ILYCfHqZuCwIE4+ajWhLYaFBkoYij3P1uFv4K86BhRA=
 github.com/tink-crypto/tink-go/v2 v2.6.0 h1:+KHNBHhWH33Vn+igZWcsgdEPUxKwBMEe0QC60t388v4=
